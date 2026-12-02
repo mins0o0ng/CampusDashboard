@@ -3,6 +3,14 @@ name: Deploy to GitHub Pages
 # 실제 React 앱(Vite 빌드)을 GitHub Pages 로 배포.
 # 데이터는 scrape.yml 이 커밋한 public/data 를 그대로 사용한다.
 # (scrape.yml 이 끝나면 workflow_run 으로 자동 재배포 — 봇 커밋은 [skip ci] 라 push 로는 안 뜸)
+#
+# 빌드(build)와 배포(deploy)를 잡 두 개로 나눈다.
+# 한 잡 안에서 업로드 직후 바로 배포하면 deploy-pages 가 방금 올린 아티팩트를
+# 아직 못 찾고 "No artifacts named github-pages" 로 실패하는 일이 잦다
+# (actions/deploy-pages#451). 잡을 나누면 조회 시점이 몇 초 뒤로 밀리고,
+# 그래도 못 찾으면 30초 기다렸다가 한 번 더 배포한다.
+# 실패한 실행을 다시 돌릴 때는 "Re-run failed jobs"(deploy 잡만)로 돌린다.
+# build 까지 다시 돌리면 같은 이름의 아티팩트가 두 개가 돼 배포가 또 실패한다.
 
 on:
   push:
@@ -18,15 +26,14 @@ permissions:
   pages: write
   id-token: write
 
+# 배포는 한 번에 하나씩. 진행 중인 배포는 끝까지 두고(중간에 끊으면 Pages 가 어중간해짐),
+# 그 사이 쌓인 대기 실행은 최신 것만 남긴다 — GitHub 공식 Pages 템플릿과 같은 설정.
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -53,10 +60,29 @@ jobs:
         uses: actions/configure-pages@v5
 
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v4
+        uses: actions/upload-pages-artifact@v5
         with:
           path: dist
 
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        continue-on-error: true # 실패해도 아래 재시도로 넘어간다(재시도까지 실패하면 그때 실패 처리)
+        uses: actions/deploy-pages@v5
+
+      - name: Wait before retry
+        if: steps.deployment.outcome == 'failure'
+        run: |
+          echo "::warning title=배포 재시도::첫 배포 시도가 실패해 30초 뒤 한 번 더 시도합니다."
+          sleep 30
+
+      - name: Deploy to GitHub Pages (retry)
+        id: deployment_retry
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@v5

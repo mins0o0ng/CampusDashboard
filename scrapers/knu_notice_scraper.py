@@ -24,11 +24,14 @@ import re
 import sys
 from dataclasses import dataclass, asdict
 from datetime import datetime
+from functools import lru_cache
 from typing import Optional
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import requests
 from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # 게시판 목록 URL 템플릿 (bbs_cde = 게시판 코드, menu_idx = 메뉴 인덱스)
 BASE = "https://www.knu.ac.kr"
@@ -57,6 +60,33 @@ HEADERS = {
         "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
     )
 }
+# (연결, 응답) 제한 시간(초). 학교 서버가 연결을 늦게 받는 날이 있어 넉넉히 둔다.
+TIMEOUT = (20, 30)
+
+
+@lru_cache(maxsize=1)
+def _session() -> requests.Session:
+    """재시도가 붙은 HTTP 세션.
+
+    www.knu.ac.kr 가 가끔 연결 자체를 받지 않아(ConnectTimeout) 하루 수집이 통째로
+    실패하곤 했다. 연결·응답 오류와 일시적인 5xx/429 는 간격을 늘려 가며 다시 시도한다
+    (재시도 간격 0 → 4 → 8초).
+    """
+    retry = Retry(
+        total=4,
+        connect=3,
+        read=2,
+        status=3,
+        backoff_factor=2,
+        status_forcelist=(429, 500, 502, 503, 504),
+        raise_on_status=False,  # 마지막 응답은 그대로 받아 raise_for_status 로 처리
+    )
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
 
 
 @dataclass
@@ -99,7 +129,7 @@ def fetch_list_html(board: int, page: int, academic: Optional[str] = None) -> st
         menu_idx = BOARDS.get(board, (67, ""))[0]
         url = LIST_URL
         params = {"bbs_cde": board, "menu_idx": menu_idx, "btin.page": page}
-    resp = requests.get(url, params=params, headers=HEADERS, timeout=15)
+    resp = _session().get(url, params=params, timeout=TIMEOUT)
     resp.raise_for_status()
     resp.encoding = resp.apparent_encoding or "utf-8"
     return resp.text
