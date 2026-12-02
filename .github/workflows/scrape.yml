@@ -11,7 +11,9 @@ name: Scrape KNU data
 
 on:
   schedule:
-    - cron: "0 21 * * *"   # 매일 06:00 KST (21:00 UTC) — GitHub 사정으로 수 시간 지연될 수 있음
+    # 매일 05:23 KST (20:23 UTC). 정각(:00)은 GitHub 예약 실행이 몰려 몇 시간씩 밀리기 쉬워
+    # 일부러 정각을 피했다. 그래도 지연될 수 있다.
+    - cron: "23 20 * * *"
   workflow_dispatch:        # 수동 실행 버튼
   push:
     branches: [main]
@@ -33,15 +35,24 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install -r scrapers/requirements.txt
-      - name: Scrape notices
+      - name: Scrape notices (학교 서버가 응답 없으면 이번 회차는 건너뜀 → 기존 공지 유지)
+        # www.knu.ac.kr 가 가끔 연결을 받지 않는다(ConnectTimeout). 스크래퍼가 몇 번 재시도하고,
+        # 그래도 안 되면 실패 대신 경고만 남긴다. 결과 파일이 없으면 commit 잡이 기존 JSON 을 그대로 둔다.
         run: |
           mkdir -p out
-          python scrapers/knu_notice_scraper.py --board 1 --pages 1 --out out/notices.json
-          python scrapers/knu_notice_scraper.py --academic academic --pages 1 --out out/notices_academic.json || true
+          if ! python scrapers/knu_notice_scraper.py --board 1 --pages 1 --out out/notices.json; then
+            rm -f out/notices.json
+            echo "::warning title=공지 수집 실패::www.knu.ac.kr 이 응답하지 않아 이번 회차는 건너뜁니다. 기존 공지 데이터를 유지합니다."
+          fi
+          if ! python scrapers/knu_notice_scraper.py --academic academic --pages 1 --out out/notices_academic.json; then
+            rm -f out/notices_academic.json
+            echo "::warning title=학사공지 수집 실패::이번 회차는 건너뛰고 기존 학사공지 데이터를 유지합니다."
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: notices
           path: out/
+          if-no-files-found: ignore
 
   meal:
     runs-on: ${{ vars.MEAL_RUNNER || 'ubuntu-latest' }}
